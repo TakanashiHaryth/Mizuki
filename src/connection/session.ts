@@ -5,7 +5,6 @@
 
 import {
   useMultiFileAuthState,
-  WASocket,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
 } from '@whiskeysockets/baileys';
@@ -14,6 +13,8 @@ import path from 'path';
 import { promises as fs } from 'fs';
 
 const AUTH_DIR = path.join(process.cwd(), 'auth_state');
+let cachedVersion: Awaited<ReturnType<typeof fetchLatestBaileysVersion>> | undefined;
+let versionCheckedAt = 0;
 
 async function protectAuthStateFiles(): Promise<void> {
   // Windows ignores POSIX permission bits; keeping this directory private to
@@ -58,8 +59,15 @@ export async function loadAuthState() {
 /**
  * Fetches the latest Baileys/WA Web version info.
  */
-export async function getLatestVersion() {
-  const { version, isLatest } = await fetchLatestBaileysVersion();
+export async function getLatestVersion(fetchVersion = fetchLatestBaileysVersion) {
+  // Avoid repeating a network lookup for every reconnect. Failed lookups remain
+  // eligible for refresh, and Baileys supplies its bundled version on timeout.
+  if (cachedVersion && Date.now() - versionCheckedAt < 5 * 60_000) {
+    return { version: cachedVersion.version, isLatest: cachedVersion.isLatest };
+  }
+  const result = await fetchVersion({ timeout: 5000, signal: AbortSignal.timeout(5000) });
+  const { version, isLatest } = result;
+  if (isLatest) { cachedVersion = result; versionCheckedAt = Date.now(); }
   logger.info({ version, isLatest }, 'WhatsApp Web version info');
   return { version, isLatest };
 }

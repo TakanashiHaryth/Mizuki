@@ -4,13 +4,13 @@
  * Deletes a quoted group message for everyone.
  */
 
-import {
-  areJidsSameUser,
-  WASocket,
-} from '@whiskeysockets/baileys';
+import { WASocket } from '@whiskeysockets/baileys';
 import { CommandHandler, CommandContext, CommandResult } from '../../types';
 import { logger } from '../../services/logger';
 import { config } from '../../config';
+import { logAdminAction } from '../../data/repositories/logRepo';
+import { upsertUser } from '../../data/repositories/userRepo';
+import { isBotJid } from '../../services/jid';
 
 export const deleteHandler: CommandHandler = {
   name: 'delete',
@@ -31,14 +31,7 @@ export const deleteHandler: CommandHandler = {
     }
 
     const participant = contextInfo?.participant;
-    const bot = sock.user;
-    const botJids = [bot?.id, bot?.jid, bot?.lid];
-    const fromMe = botJids.some(
-      (botJid) =>
-        !!botJid &&
-        !!participant &&
-        (botJid === participant || areJidsSameUser(botJid, participant))
-    );
+    const fromMe = participant ? isBotJid(sock, participant) : false;
 
     try {
       await sock.sendMessage(ctx.group.waGroupId, {
@@ -49,6 +42,9 @@ export const deleteHandler: CommandHandler = {
           participant,
         },
       });
+
+      const targetUserId = participant ? await upsertUser(participant) : null;
+      await logAdminAction(ctx.group.groupId, ctx.sender.userId, targetUserId, 'delete');
 
       return { reply: '✅ Mesej telah dipadam.', success: true };
     } catch (err) {

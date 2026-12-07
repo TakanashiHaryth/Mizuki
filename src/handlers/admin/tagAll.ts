@@ -34,16 +34,11 @@ export const tagAllHandler: CommandHandler = {
         ? `📢 *${ctx.args.join(' ')}*\n\n` + participants.map((p: any) => `@${p.id.split('@')[0]}`).join(' ')
         : '📢 *Attention everyone!*\n\n' + participants.map((p: any) => `@${p.id.split('@')[0]}`).join(' ');
 
-      // Send directly via socket since we need the mentions array
-      await sock.sendMessage(ctx.group.waGroupId, {
-        text: messageText,
-        mentions,
-      });
-
       await logAdminAction(ctx.group.groupId, ctx.sender.userId, null, 'tagall');
-
-      // Return empty string since we already sent the message
-      return { reply: '', success: true };
+      return {
+        reply: { type: 'text', text: messageText, mentions },
+        success: true,
+      };
     } catch (err) {
       logger.error({ err }, 'TagAll failed');
       return {

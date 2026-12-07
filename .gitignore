@@ -7,6 +7,10 @@ backups/
 !.env.example
 *.log
 .mizuki.lock
+.mizuki-supervisor.lock
+.mizuki-backup.lock
+logs/
+.mizuki-build/
 .pnp.cjs
 .pnp.loader.mjs
 yarn.lock

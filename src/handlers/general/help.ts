@@ -1,7 +1,7 @@
 /**
  * Command: help
  * Category: general
- * Lists all available commands grouped by category using interactive list message.
+ * Lists all available commands directly in WhatsApp text, grouped by category.
  */
 
 import { CommandHandler, CommandResult, CommandContext } from '../../types';
@@ -55,14 +55,22 @@ export const helpHandler: CommandHandler = {
       });
     }
 
-    await (ctx as any).sock.sendMessage(ctx.group.waGroupId, {
-      sections,
-      buttonText: '📋 View Commands',
-      title: '📖 Mizuki Commands',
-      footer: `Prefix: ${config.bot.prefix}  |  Wake-word: "Mizuki"`,
-      text: 'Select a category to view commands',
-    }, { quoted: ctx.message });
+    const commandList = sections
+      .map((section) => [
+        `*${section.title}*`,
+        ...section.rows.map((row) => `- ${row.title}`),
+      ].join('\n'))
+      .join('\n\n');
 
-    return { reply: '', success: true };
+    return { reply: {
+      type: 'text',
+      text: [
+        '*📖 Mizuki Commands*',
+        commandList,
+        `Contoh AI: Mizuki apa khabar?`,
+        `Contoh muat turun: ${config.bot.prefix} yt <link>`,
+        `Prefix: ${config.bot.prefix}  |  Wake-word: "Mizuki"`,
+      ].join('\n\n'),
+    }, success: true };
   },
 };

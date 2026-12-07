@@ -4,6 +4,9 @@
  */
 
 import { proto } from '@whiskeysockets/baileys';
+import type { MediaJobType } from './data/repositories/mediaJobRepo';
+import type { GroupFeature, GroupSettings } from './services/groupSettings';
+import type { AIRequestTiming } from './services/aiTiming';
 
 /** Categories that a command can belong to */
 export type CommandCategory = 'admin' | 'general' | 'utility' | 'minigame' | 'media' | 'ai';
@@ -23,9 +26,13 @@ export interface CommandContext {
   group: {
     waGroupId: string;
     groupId: number;
+    /** Loaded by the router for this group; omitted only in direct handler tests. */
+    settings?: GroupSettings;
   };
   /** The full raw text of the message */
   rawText: string;
+  /** Safe per-request latency collector; no chat/identity data is recorded. */
+  aiTiming?: AIRequestTiming;
 }
 
 /** A media reply (image, video, sticker, etc.) */
@@ -55,7 +62,21 @@ export interface PollReply {
   selectableCount: number;
 }
 
-export type CommandReply = string | TextReply | MediaReply | PollReply;
+/** WhatsApp interactive command list with a guaranteed plain-text fallback. */
+export interface ListReply {
+  type: 'list';
+  title: string;
+  text: string;
+  footer: string;
+  buttonText: string;
+  sections: Array<{
+    title: string;
+    rows: Array<{ title: string; description?: string; rowId: string }>;
+  }>;
+  fallbackText: string;
+}
+
+export type CommandReply = string | TextReply | MediaReply | PollReply | ListReply;
 
 /** The result returned by every handler's execute() */
 export interface CommandResult {
@@ -75,6 +96,8 @@ export interface CommandHandler {
   category: CommandCategory;
   /** If true, only group admins can use this command */
   adminOnly: boolean;
+  /** Group-level feature switch. Privacy/memory controls remain available with AI off. */
+  feature?: GroupFeature;
   /** Admin command also needs the bot itself to be admin (defaults to true). */
   requiresBotAdmin?: boolean;
   /** Cooldown in seconds (omit or 0 = no cooldown) */
@@ -86,6 +109,8 @@ export interface CommandHandler {
   };
   /** Reacts with processing/success/failure status for longer-running commands. */
   processingReaction?: boolean;
+  /** Persistent job category for media observability. */
+  mediaJobType?: MediaJobType;
   /** Execute the command and return a result */
   execute(ctx: CommandContext): Promise<CommandResult>;
 }
@@ -96,5 +121,9 @@ export interface LLMAdapter {
     systemPrompt: string;
     history: { role: 'user' | 'assistant'; content: string }[];
     userMessage: string;
+    /** Applied by the provider router; adapters must forward cancellation. */
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    timing?: AIRequestTiming;
   }): Promise<string>;
 }

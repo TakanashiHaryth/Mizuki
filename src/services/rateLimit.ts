@@ -135,30 +135,84 @@ export async function consumeUserRateLimit(
   }
 }
 
-// ─── Global send-rate token bucket (in-memory, resets on restart) ───
+// ─── Global send-rate queue (in-memory, resets on restart) ───
 
-const BUCKET_MAX_TOKENS = 30; // max messages per window
-const BUCKET_REFILL_RATE = 1; // tokens per second
-let bucketTokens = BUCKET_MAX_TOKENS;
-let lastRefill = Date.now();
+import { config } from '../config';
 
-/**
- * Attempts to consume one token from the global send-rate bucket.
- * Returns true if sending is allowed, false if the bot should slow down.
- */
-export function consumeSendToken(): boolean {
-  const now = Date.now();
-  const elapsed = (now - lastRefill) / 1000;
+export class SendQueueFullError extends Error {
+  constructor() {
+    super('WhatsApp send queue is full');
+    this.name = 'SendQueueFullError';
+  }
+}
 
-  // Refill tokens based on elapsed time
-  bucketTokens = Math.min(BUCKET_MAX_TOKENS, bucketTokens + elapsed * BUCKET_REFILL_RATE);
-  lastRefill = now;
+/** Fair token bucket: callers wait for capacity instead of losing replies silently. */
+export class SendRateLimiter {
+  private tokens: number;
+  private lastRefill = Date.now();
+  private timer?: NodeJS.Timeout;
+  private readonly waiting: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
-  if (bucketTokens >= 1) {
-    bucketTokens -= 1;
-    return true;
+  constructor(
+    private readonly bucketSize: number,
+    private readonly refillPerSecond: number,
+    private readonly maxQueued: number
+  ) {
+    this.tokens = bucketSize;
   }
 
-  logger.warn('Global send-rate limit reached, message throttled');
-  return false;
+  acquire(): Promise<void> {
+    this.refill();
+    if (this.tokens >= 1 && this.waiting.length === 0) {
+      this.tokens -= 1;
+      return Promise.resolve();
+    }
+    if (this.waiting.length >= this.maxQueued) {
+      logger.warn({ queued: this.waiting.length }, 'WhatsApp send queue is full');
+      return Promise.reject(new SendQueueFullError());
+    }
+    return new Promise<void>((resolve, reject) => {
+      this.waiting.push({ resolve, reject });
+      this.schedule();
+    });
+  }
+
+  private refill(): void {
+    const now = Date.now();
+    const elapsed = (now - this.lastRefill) / 1000;
+    this.tokens = Math.min(this.bucketSize, this.tokens + elapsed * this.refillPerSecond);
+    this.lastRefill = now;
+  }
+
+  private drain(): void {
+    this.refill();
+    while (this.tokens >= 1 && this.waiting.length > 0) {
+      this.tokens -= 1;
+      this.waiting.shift()!.resolve();
+    }
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.timer || this.waiting.length === 0) return;
+    const missingTokens = Math.max(0, 1 - this.tokens);
+    const delayMs = Math.max(1, Math.ceil((missingTokens / this.refillPerSecond) * 1000));
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.drain();
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  get queued(): number { return this.waiting.length; }
+}
+
+const sendRateLimiter = new SendRateLimiter(
+  config.send.bucketSize,
+  config.send.refillPerSecond,
+  config.send.maxQueued
+);
+
+export function waitForSendToken(): Promise<void> {
+  return sendRateLimiter.acquire();
 }

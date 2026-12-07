@@ -95,6 +95,7 @@ async function downloadVideoWithLimit(
 export const statusVideoHandler: CommandHandler = {
   name: 'status',
   category: 'media',
+  mediaJobType: 'status',
   adminOnly: false,
   processingReaction: true,
 

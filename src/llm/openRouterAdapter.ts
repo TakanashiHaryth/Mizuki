@@ -16,6 +16,7 @@ export function classifyOpenRouterError(err: any): Error {
 
 export const openRouterAdapter: LLMAdapter = {
   async chat(params): Promise<string> {
+    const timeoutMs = params.timeoutMs ?? config.ai.timeoutMs;
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
@@ -32,7 +33,7 @@ export const openRouterAdapter: LLMAdapter = {
             { role: 'user', content: params.userMessage },
           ],
         }),
-        signal: AbortSignal.timeout(config.ai.timeoutMs),
+        signal: params.signal ?? AbortSignal.timeout(timeoutMs),
       });
       const responseText = await response.text();
       let payload: OpenRouterResponse = {};
@@ -57,7 +58,7 @@ export const openRouterAdapter: LLMAdapter = {
       if (classifiedError instanceof LLMRateLimitError) {
         logger.warn('OpenRouter rate limit hit (429)');
       } else if (classifiedError instanceof LLMTimeoutError) {
-        logger.warn({ timeoutMs: config.ai.timeoutMs }, 'OpenRouter request timed out');
+        logger.warn({ timeoutMs }, 'OpenRouter request timed out');
       } else {
         logger.error({ err }, 'OpenRouter API call failed');
       }

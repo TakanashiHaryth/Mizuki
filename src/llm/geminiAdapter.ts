@@ -11,7 +11,7 @@ import { classifyProviderError, LLMRateLimitError, LLMTimeoutError } from './pro
 
 const genAI = new GoogleGenAI({ apiKey: config.gemini.apiKey });
 
-export { LLMRateLimitError, LLMTimeoutError } from './providerErrors';
+export { LLMRateLimitError, LLMTimeoutError, LLMTransientError } from './providerErrors';
 
 /** Converts provider-specific transient statuses into stable application errors. */
 export function classifyGeminiError(err: any): Error {
@@ -20,6 +20,7 @@ export function classifyGeminiError(err: any): Error {
 
 export const geminiAdapter: LLMAdapter = {
   async chat(params): Promise<string> {
+    const timeoutMs = params.timeoutMs ?? config.ai.timeoutMs;
     try {
       const history: Content[] = params.history.map((msg) => ({
         role: msg.role === 'user' ? 'user' : 'model',
@@ -28,7 +29,9 @@ export const geminiAdapter: LLMAdapter = {
 
       const generationConfig: GenerateContentConfig = {
         systemInstruction: params.systemPrompt,
-        httpOptions: { timeout: config.ai.timeoutMs },
+        // One attempt here: transient failures are handled by our bounded fallback.
+        httpOptions: { timeout: timeoutMs, retryOptions: { attempts: 1 } },
+        abortSignal: params.signal ?? AbortSignal.timeout(timeoutMs),
       };
 
       // Newer Gemini models think before answering by default. Mizuki handles
@@ -62,7 +65,7 @@ export const geminiAdapter: LLMAdapter = {
       }
 
       if (classifiedError instanceof LLMTimeoutError) {
-        logger.warn({ timeoutMs: config.ai.timeoutMs }, 'Gemini request timed out or was cancelled');
+        logger.warn({ timeoutMs }, 'Gemini request timed out or was cancelled');
         throw classifiedError;
       }
 

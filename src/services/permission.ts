@@ -3,33 +3,9 @@
  * Checks live admin status via Baileys group metadata — never trusts the cached DB role.
  */
 
-import {
-  areJidsSameUser,
-  GroupParticipant,
-  WASocket,
-} from '@whiskeysockets/baileys';
+import { WASocket } from '@whiskeysockets/baileys';
 import { logger, maskJid } from './logger';
-
-/**
- * Matches a group participant against any known form of a WhatsApp identity.
- * Modern LID-addressed groups expose anonymous @lid IDs alongside phone-number
- * JIDs, so comparing participant.id alone is not reliable.
- */
-function participantMatches(
-  participant: GroupParticipant,
-  targetJids: Array<string | undefined>
-): boolean {
-  const participantJids = [participant.id, participant.jid, participant.lid];
-
-  return participantJids.some((participantJid) =>
-    targetJids.some(
-      (targetJid) =>
-        !!participantJid &&
-        !!targetJid &&
-        (participantJid === targetJid || areJidsSameUser(participantJid, targetJid))
-    )
-  );
-}
+import { participantMatches } from './jid';
 
 /**
  * Checks whether a sender is an admin in a group by fetching LIVE group metadata.

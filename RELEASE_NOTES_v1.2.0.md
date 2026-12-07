@@ -44,7 +44,8 @@ Group admins can now view, change, or reset Mizuki's personality directly from W
 !m personality reset
 ```
 
-Each group's personality is stored in MySQL.
+In v1.2.0 each group's personality was stored in MySQL. Mizuki v1.2.1 and later
+store this data in PostgreSQL; see the current README and changelog for migration steps.
 
 `personality.md`, `PERSONALITY_FILE`, and `BOT_PERSONA` are no longer used.
 

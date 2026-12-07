@@ -10,6 +10,7 @@ import {
   normalizePersonality,
 } from '../../services/personality';
 import { logger } from '../../services/logger';
+import { logAdminAction } from '../../data/repositories/logRepo';
 
 export const personalityHandler: CommandHandler = {
   name: 'personality',
@@ -40,8 +41,14 @@ export const personalityHandler: CommandHandler = {
 
       if (action === 'reset' || action === 'default') {
         await setGroupPersonality(ctx.group.groupId, null);
+        await logAdminAction(
+          ctx.group.groupId,
+          ctx.sender.userId,
+          null,
+          'personality_reset'
+        );
         return {
-          reply: `✅ Personaliti Mizuki dikembalikan kepada default: *${DEFAULT_PERSONALITY}*`,
+          reply: `✅ Personaliti Mizuki dikembalikan kepada default: *${DEFAULT_PERSONALITY}*\nKonteks AI diasingkan apabila personaliti berubah; sejarah lama tidak dipadam.`,
           success: true,
         };
       }
@@ -64,8 +71,14 @@ export const personalityHandler: CommandHandler = {
       }
 
       await setGroupPersonality(ctx.group.groupId, personality);
+      await logAdminAction(
+        ctx.group.groupId,
+        ctx.sender.userId,
+        null,
+        'personality_set'
+      );
       return {
-        reply: `✅ Personaliti Mizuki untuk group ini sudah diubah.\nSifat: *${personality}*`,
+        reply: `✅ Personaliti Mizuki untuk group ini sudah diubah.\nSifat: *${personality}*\nKonteks AI diasingkan apabila personaliti berubah; sejarah lama tidak dipadam.`,
         success: true,
       };
     } catch (err) {

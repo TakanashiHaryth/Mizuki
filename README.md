@@ -28,15 +28,14 @@
   <img src="https://img.shields.io/badge/Language-English%20%7C%20Malay-7E22CE?style=flat-square" alt="Language Support"/>
   <img src="https://img.shields.io/badge/Status-Active_Development-22C55E?style=flat-square" alt="Development Status"/>
   <img src="https://img.shields.io/badge/Runtime-Node.js_20+-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js Version"/>
-  <img src="https://img.shields.io/badge/Release-v1.2.0-00BFFF?style=flat-square" alt="Mizuki v1.2.0"/>
+  <img src="https://img.shields.io/badge/Release-v1.2.1-00BFFF?style=flat-square" alt="Mizuki v1.2.1"/>
 </p>
 
 </div>
 
 ---
 
-> Current release: **v1.2.0** — see [CHANGELOG.md](CHANGELOG.md) and
-> [release notes](RELEASE_NOTES_v1.2.0.md) for details.
+> Current release: **v1.2.1** — see [CHANGELOG.md](CHANGELOG.md) for details.
 
 ## 🌌 About Mizuki
 
@@ -152,6 +151,42 @@ A space between the prefix and command is required, for example `!m help`.
 | `!m tagall`  | Mention all group members                           |
 | `!m delete`  | Delete a replied message                            |
 | `!m personality [sifat]` | View or change Mizuki's personality for the group |
+| `!m settings` | View this group's AI, downloader, minigame and language settings |
+
+When custom traits are set, Mizuki uses them for its speaking style instead of
+forcing the default friendly tone. Changing traits or resetting to default starts
+a new AI context revision for all members in that group. Older conversations are
+retained but excluded from the new context; selecting a previously used personality
+also starts fresh. Setting the same traits again does not reset context. Replies
+already in progress stay attached to the revision under which they started.
+`forgetme` still deletes the user's AI memory across all archived revisions.
+This requires `npm run migrate`; on first upgrade, existing custom-personality
+groups also start a fresh context without deleting their stored history.
+
+Group admins can change one setting at a time:
+
+```text
+!m settings ai off
+!m settings download off
+!m settings minigame off
+!m settings language en
+```
+
+Use `on` to enable a feature again and `language ms` for Bahasa Melayu.
+`download` covers `yt`, `tt`, `ig`/`instagram` and `x`, including audio mode;
+sticker/video conversions remain available. `ai off` blocks both the `ai` command
+and the Mizuki wake word, while `forgetme`/`rememberme`/`privacy` remain available.
+All features start enabled and the default language is `ms`. Settings apply only
+to this group and to new commands; already-running work is not cancelled.
+
+Settings are stored in PostgreSQL and survive restarts. Only a live group admin
+can view/change them; the bot itself does not need admin privileges for settings.
+Changes and their previous/new values are saved atomically in the admin audit log.
+The language preference controls AI prompts, settings and router messages; legacy
+command-specific messages/help remain mixed Malay/English for now.
+Run `npm run migrate` before starting the updated bot. The explicit local check
+`npm run test:db:settings` verifies persistence/isolation using temporary test rows
+that it removes afterwards. Stop managed watch before running build-based checks.
 
 ### 🌐 General Commands
 
@@ -172,6 +207,7 @@ A space between the prefix and command is required, for example `!m help`.
 | `Mizuki, [message]` | Talk directly to Mizuki               |
 | `!m ai [message]`    | Send a prompt to the configured AI    |
 | `!m forgetme`        | Delete personal AI memory and opt out |
+| `!m rememberme`      | Re-enable memory for new AI chats     |
 
 ### 📊 Utility Commands
 
@@ -340,6 +376,8 @@ so a failed provider cannot restart the full timeout for the next fallback.
 
 ## 🚀 Installation
 
+For CachyOS/Arch and Linux background operation, see [Linux setup](docs/LINUX.md).
+
 ### 1. Clone the Repository
 
 ```powershell
@@ -373,9 +411,10 @@ Open `.env` and configure the required values:
 BOT_PREFIX=!m
 
 GEMINI_API_KEY=your_gemini_api_key
-# Optional free fallback, automatically used when Gemini fails
+# Optional free fallback, used only for temporary Gemini failures
 OPENROUTER_API_KEY=your_openrouter_api_key
 OPENROUTER_MODEL=openrouter/free
+AI_FALLBACK_ENABLED=true
 
 DATABASE_URL=postgresql://mizuki:your_strong_password@localhost:5432/mizuki_bot
 # For a hosted database, paste the private PostgreSQL URL supplied by the provider.
@@ -397,6 +436,9 @@ STICKER_AUTHOR=Mizuki Bot
 > Never commit the real `.env` file to GitHub.
 
 Keep `.env.example` inside the repository because it acts as a safe configuration template for other developers.
+
+Run `npm run doctor` after configuration to verify FFmpeg, download tools,
+PostgreSQL client/database connectivity, WhatsApp session state and AI provider readiness.
 
 ### 4. Create the Database
 
@@ -544,25 +586,14 @@ Mizuki/
 
 ## 🌐 Multilingual Support
 
-Mizuki currently supports:
+Mizuki currently contains a mixture of:
 
 * 🇬🇧 English
 * 🇲🇾 Malay
 
-The active language can be selected according to the user's preference.
-
-```text
-User Language
-     │
-     ▼
-Language Detection / Preference
-     │
-     ├── English Response
-     │
-     └── Malay Response
-```
-
-Additional languages can be added through the bot's translation or language configuration system.
+Messages are currently written directly in the handlers. Per-user/per-group
+language selection and a centralized translation system are planned but are not
+implemented yet.
 
 ---
 
@@ -627,6 +658,8 @@ Users can delete their memory and opt out using:
 !m forgetme
 ```
 
+They can enable memory again for future conversations using `!m rememberme`.
+
 ### Rate Limiting and Media Queue
 
 AI commands use per-user limits to reduce:
@@ -636,10 +669,28 @@ AI commands use per-user limits to reduce:
 * Excessive AI provider usage
 
 AI input and response text have no Mizuki-level length cap. Provider context
-windows and WhatsApp message limits still apply. When both API keys are set,
-Gemini is tried first and OpenRouter's free-model router is used automatically
-if Gemini fails. This sends the current message, conversation memory and system
-instructions to OpenRouter, which may route them to a third-party free model.
+windows and WhatsApp message limits still apply. AI provider requests time out
+after `AI_TIMEOUT_MS` (default `20000`) so group replies do not hang too long.
+With fallback available, the first provider instead has up to
+`AI_PRIMARY_TIMEOUT_MS` (default `10000`, capped by `AI_TIMEOUT_MS`). A single
+provider retains the full timeout. Each attempt has a cancellation signal and
+an outer deadline; Gemini SDK retries are disabled so fallback is not delayed
+by hidden retries. These are client-side deadlines, not a guarantee that the
+provider stops processing or charging for an already submitted request.
+When both API keys are set, Gemini is tried first. OpenRouter is used only for
+rate limits, timeouts, network errors or temporary provider failures. Permanent
+errors such as an invalid API key do not trigger fallback. Set
+`AI_FALLBACK_ENABLED=false` to prevent Gemini content from being sent to
+OpenRouter. When fallback is enabled, the current message, conversation memory
+and system instructions may be routed to a third-party free model.
+
+The bot writes one `AI response timing` / `ai_latency` summary to its normal
+logs per AI command. It includes a random trace ID, command/user queue waits,
+database/memory stages, individual provider durations/outcomes, outbound pacing
+and WhatsApp send time. No message text, identity, prompt, key or raw provider
+error is included in this summary. Time starts when the bot queues the incoming
+command, not when the person sends it; WhatsApp delivery/read receipts are not
+measured. No typing notification is sent.
 
 Media conversion commands have no per-user usage limit. By default, Mizuki
 processes one conversion at a time while later requests wait in a bounded queue.
@@ -728,6 +779,59 @@ The developers and contributors are not responsible for account restrictions cau
 
 ## 🗺️ Development Roadmap
 
+### Windows background operation
+
+After building with `npm run build`, run `npm run windows:setup` once. It installs
+two Windows Task Scheduler tasks for the current user without saving a Windows
+password. `Mizuki-DailyBackup` runs daily at 03:00 computer local time, verifies
+the SHA-256 checksum and gzip contents, and applies `DB_BACKUP_RETENTION_DAYS`
+(default 30). If the PC is asleep/off, the missed backup runs when available.
+These tasks require the Windows user to be logged in.
+
+`Mizuki-Bot` is installed **disabled**. Pair a fresh WhatsApp session with
+`npm start`, stop the foreground bot with Ctrl+C, then run `npm run windows:enable`.
+The bot starts hidden immediately and on future Windows logins. The supervisor
+restarts crashes with a 2–60 second backoff and refuses to start without a
+registered WhatsApp session. A logged-out session stops the supervisor and needs
+manual pairing. `npm run windows:disable` prevents future automatic starts;
+it does not stop an already running process. Use `npm run windows:stop` to stop
+the owned supervisor/child process tree and disable auto-start. Use
+`npm run windows:restart` to restart the managed bot safely.
+
+Check tasks with `npm run windows:status`. To remove stopped tasks, run
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action Remove`.
+No service runs when the user is signed out; 24/7 unattended server deployment
+requires a different service configuration.
+
+The supervisor saves logs in `logs/bot.log` and `logs/backup.log`. Each keeps
+one 10 MB active file and five archives by default (about 60 MB per stream).
+Configure `LOG_DIRECTORY`, `LOG_FILE_MAX_MB` and `LOG_FILE_ARCHIVES` if needed.
+Foreground `npm start` still prints to the terminal for QR pairing. Logs and
+backups contain private account data; keep them out of public uploads.
+
+Media conversion now invokes FFmpeg directly with time limits and local-file
+protocol restrictions; the unsupported `fluent-ffmpeg` wrapper is no longer used.
+
+Managed mode watches TypeScript/JSON files under `src`, `tsconfig.json`,
+`package.json` and `package-lock.json` by default (`BOT_WATCH_ENABLED=true`).
+After saves settle, it compiles into `.mizuki-build/` without modifying the running
+`dist/`. Failed compilation keeps the previous bot running; a successful build
+stops the bot through IPC, replaces the compiled output and starts the bot again.
+If more edits arrive during compilation, the outdated build is discarded and the
+latest source is built. Expect a short WhatsApp reconnection after successful saves.
+
+Changes to `.env` or Windows scripts need `npm run windows:restart`; `.env` is
+excluded from watch. Changes to the supervisor/watcher implementation take effect
+after restarting the supervisor too. Dependency changes still require `npm install`
+or `npm ci`. Avoid manually running `npm test`/`npm run build` during a watch rebuild,
+as these commands also write `dist/`. To disable watch, set `BOT_WATCH_ENABLED=false`
+in `.env` and restart. Build results appear in `logs/bot.log`.
+
+`npm test` includes real media conversions, log rotation, crash recovery and
+corrupt gzip verification. GitHub Actions runs these checks and dependency audit
+on pushes and pull requests; no production secrets or real WhatsApp session are
+needed. The workflow starts only after this file is uploaded to GitHub.
+
 * [x] WhatsApp connection through Baileys
 * [x] TypeScript command system
 * [x] Group administration tools
@@ -737,7 +841,9 @@ The developers and contributors are not responsible for account restrictions cau
 * [x] Poll creation
 * [x] Media conversion
 * [x] Simple minigames
-* [x] English and Malay support
+* [x] Mixed English and Malay command messages
+* [x] Per-group AI, downloader and minigame switches with language preferences for AI/settings
+* [ ] Per-user/per-group language preference and translation system
 * [ ] Web-based administration dashboard
 * [ ] Command permission configuration
 * [ ] Custom welcome and goodbye messages

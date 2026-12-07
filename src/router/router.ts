@@ -14,15 +14,19 @@ import { isAdmin, isBotAdmin } from '../services/permission';
 import {
   checkCooldown,
   recordUsage,
-  consumeSendToken,
+  waitForSendToken,
   consumeUserRateLimit,
 } from '../services/rateLimit';
 import { mediaQueue, MediaQueueFullError } from '../services/mediaQueue';
 import { upsertUser } from '../data/repositories/userRepo';
-import { upsertGroup, upsertGroupMember } from '../data/repositories/groupRepo';
+import { upsertGroup, upsertGroupMember, getGroupSettings } from '../data/repositories/groupRepo';
 import { logCommandUsage } from '../data/repositories/logRepo';
 import { logger, maskJid } from '../services/logger';
 import { config } from '../config';
+import { consoleBridge, recordConsoleHistory, errorCategory } from '../services/consoleOperations';
+import { commandQueue } from '../services/taskQueue';
+import { AIRequestTiming, AIOutcome, measureAIStage } from '../services/aiTiming';
+import { createMediaJob, setMediaJobStatus } from '../data/repositories/mediaJobRepo';
 
 // Import all command handlers
 import { kickHandler } from '../handlers/admin/kick';
@@ -31,6 +35,8 @@ import { demoteHandler } from '../handlers/admin/demote';
 import { tagAllHandler } from '../handlers/admin/tagAll';
 import { deleteHandler } from '../handlers/admin/delete';
 import { personalityHandler } from '../handlers/admin/personality';
+import { settingsHandler } from '../handlers/admin/settings';
+import { commandFeature, isFeatureEnabled, groupText, GroupLanguage } from '../services/groupSettings';
 import { infoBotHandler } from '../handlers/general/infoBot';
 import { infoGroupHandler } from '../handlers/general/infoGroup';
 import { infoMemberHandler } from '../handlers/general/infoMember';
@@ -51,6 +57,7 @@ import { instagramDownloadHandler } from '../handlers/media/instagramDownloader'
 import { xDownloadHandler } from '../handlers/media/twitterDownloader';
 import { aiChatHandler } from '../handlers/ai/chat';
 import { forgetMeHandler } from '../handlers/ai/forgetMe';
+import { rememberMeHandler } from '../handlers/ai/rememberMe';
 import { pollHandler } from '../handlers/utility/poll';
 
 /** Registry of all command handlers, keyed by command name */
@@ -64,6 +71,7 @@ const allHandlers: CommandHandler[] = [
   tagAllHandler,
   deleteHandler,
   personalityHandler,
+  settingsHandler,
   infoBotHandler,
   infoGroupHandler,
   infoMemberHandler,
@@ -84,6 +92,7 @@ const allHandlers: CommandHandler[] = [
   xDownloadHandler,
   aiChatHandler,
   forgetMeHandler,
+  rememberMeHandler,
   pollHandler,
 ];
 
@@ -116,6 +125,29 @@ function extractMessageText(msg: proto.IWebMessageInfo): string {
   );
 }
 
+/** Cheap prefilter used before a message enters the bounded command queue. */
+export function isActionableGroupMessage(msg: proto.IWebMessageInfo): boolean {
+  const key = msg.key;
+  if (!key?.remoteJid?.endsWith('@g.us') || key.fromMe || !msg.message) return false;
+  const text = extractMessageText(msg);
+  return Boolean(text && parseMessage(text).triggered);
+}
+
+export async function notifyCommandQueueFull(
+  sock: WASocket,
+  msg: proto.IWebMessageInfo,
+  retryOf?: number
+): Promise<void> {
+  const jid = msg.key?.remoteJid;
+  if (!jid) return;
+  await sendReply(
+    sock,
+    jid,
+    '⏳ Mizuki sedang menerima terlalu banyak arahan. Sila cuba semula sebentar lagi.',
+    msg
+  );
+}
+
 /**
  * Sends a text or media reply to the group.
  */
@@ -123,17 +155,24 @@ async function sendReply(
   sock: WASocket,
   jid: string,
   reply: CommandReply,
-  quotedMsg?: proto.IWebMessageInfo
+  quotedMsg?: proto.IWebMessageInfo,
+  aiTiming?: AIRequestTiming
 ): Promise<void> {
   if (typeof reply === 'string' && reply.trim().length === 0) return;
   if (typeof reply !== 'string' && reply.type === 'text' && reply.text.trim().length === 0) return;
 
-  // Global send-rate check
-  if (!consumeSendToken()) {
-    logger.warn('Send throttled by global rate limit');
-    return;
-  }
+  // Wait for WhatsApp capacity instead of silently dropping the reply.
+  await measureAIStage(aiTiming, 'send_queue', waitForSendToken);
 
+  await measureAIStage(aiTiming, 'whatsapp_send', () => sendReplyPayload(sock, jid, reply, quotedMsg));
+}
+
+async function sendReplyPayload(
+  sock: WASocket,
+  jid: string,
+  reply: CommandReply,
+  quotedMsg?: proto.IWebMessageInfo
+): Promise<void> {
   if (typeof reply === 'string') {
     await sock.sendMessage(jid, { text: reply }, { quoted: quotedMsg });
   } else {
@@ -191,6 +230,25 @@ async function sendReply(
           { quoted: quotedMsg }
         );
         break;
+      case 'list':
+        try {
+          await sock.sendMessage(
+            jid,
+            {
+              sections: reply.sections,
+              buttonText: reply.buttonText,
+              title: reply.title,
+              footer: reply.footer,
+              text: reply.text,
+            } as any,
+            { quoted: quotedMsg }
+          );
+        } catch (err) {
+          logger.warn({ err }, 'Interactive command list failed; sending text fallback');
+          await waitForSendToken();
+          await sock.sendMessage(jid, { text: reply.fallbackText }, { quoted: quotedMsg });
+        }
+        break;
     }
   }
 }
@@ -220,12 +278,24 @@ async function sendStatusReaction(
  */
 export async function handleMessage(
   sock: WASocket,
-  msg: proto.IWebMessageInfo
+  msg: proto.IWebMessageInfo,
+  retryOf?: number,
+  enqueuedAt = performance.now()
 ): Promise<void> {
+  const handlingStartedAt = performance.now();
   const key = msg.key;
   if (!key) return;
 
   let processingReactionStarted = false;
+  let language: GroupLanguage = 'ms';
+  let aiTiming: AIRequestTiming | undefined;
+  let aiOutcome: AIOutcome = 'failed';
+  let tracked: { command: string; started: number; jobId?: number; executedSuccess?: boolean; reported?: boolean; media?: boolean } | undefined;
+  const record = (success: boolean, reason?: string) => {
+    if (!tracked || tracked.reported) return; tracked.reported = true;
+    recordConsoleHistory({ kind: 'command', command: tracked.command, outcome: success ? 'success' : 'failed', reason, durationMs: Date.now() - tracked.started, jobId: tracked.jobId, retryOf });
+    if (!success && tracked.media && tracked.jobId && !tracked.executedSuccess) { const id = tracked.jobId; consoleBridge.retainRetry(id, () => commandQueue.run(() => handleMessage(sock, msg, id))); }
+  };
   try {
     // Ignore non-group messages, status broadcasts, and bot's own messages
     const remoteJid = key.remoteJid;
@@ -239,15 +309,23 @@ export async function handleMessage(
     // Parse the message for triggers
     const parsed = parseMessage(text);
     if (!parsed.triggered) return;
+    if (parsed.command === 'ai') {
+      aiTiming = new AIRequestTiming(enqueuedAt);
+      aiTiming.add('command_queue', handlingStartedAt - enqueuedAt);
+    }
 
     const senderJid = key.participant || key.remoteJid || '';
     const groupJid = remoteJid;
 
     // Auto-register user and group in DB (fire-and-forget style, but await for IDs)
     const pushName = msg.pushName || undefined;
-    const userId = await upsertUser(senderJid, pushName);
-    const groupId = await upsertGroup(groupJid);
-    await upsertGroupMember(groupId, userId);
+    const { userId, groupId, groupSettings } = await measureAIStage(aiTiming, 'router_db', async () => {
+      const userId = await upsertUser(senderJid, pushName);
+      const groupId = await upsertGroup(groupJid);
+      await upsertGroupMember(groupId, userId);
+      return { userId, groupId, groupSettings: await getGroupSettings(groupId) };
+    });
+    language = groupSettings.language;
 
     // Find the matching handler
     const handler = handlers.get(parsed.command);
@@ -255,9 +333,25 @@ export async function handleMessage(
       await sendReply(
         sock,
         groupJid,
-        `❌ Unknown command *${parsed.command}*. Type *${config.bot.prefix} help* to see available commands.`,
+        groupText(language,
+          `❌ Arahan *${parsed.command}* tidak dikenali. Taip *${config.bot.prefix} help* untuk melihat senarai.`,
+          `❌ Unknown command *${parsed.command}*. Type *${config.bot.prefix} help* to see available commands.`),
         msg
       );
+      return;
+    }
+
+    const blocked = (reason: string) => {
+      aiOutcome = 'blocked';
+      recordConsoleHistory({ kind: 'command', command: handler.name, outcome: 'blocked', reason, durationMs: 0, retryOf });
+    };
+    // Gate before rate limits, media jobs or provider calls. Aliases share the same handler feature.
+    const feature = commandFeature(handler);
+    if (feature && !isFeatureEnabled(groupSettings, feature)) {
+      blocked('feature_disabled');
+      await sendReply(sock, groupJid, groupText(language,
+        `⛔ Fungsi *${feature}* dimatikan dalam kumpulan ini. Admin boleh gunakan *${config.bot.prefix} settings ${feature} on*.`,
+          `⛔ *${feature}* is disabled in this group. An admin can use *${config.bot.prefix} settings ${feature} on*.`), msg, aiTiming);
       return;
     }
 
@@ -265,17 +359,23 @@ export async function handleMessage(
     if (handler.adminOnly) {
       const senderIsAdmin = await isAdmin(sock, groupJid, senderJid);
       if (!senderIsAdmin) {
-        await sendReply(sock, groupJid, '🔒 This command is for admins only.', msg);
+        blocked('not_admin');
+        await upsertGroupMember(groupId, userId, 'member');
+        await sendReply(sock, groupJid, groupText(language, '🔒 Arahan ini untuk admin kumpulan sahaja.',
+          '🔒 This command is for admins only.'), msg);
         return;
       }
+      await upsertGroupMember(groupId, userId, 'admin');
 
       // Also check if the bot itself is admin (needed for kick/promote/demote)
       const botIsAdmin = handler.requiresBotAdmin === false || await isBotAdmin(sock, groupJid);
       if (!botIsAdmin) {
+        blocked('bot_not_admin');
         await sendReply(
           sock,
           groupJid,
-          '⚠️ I need to be a group admin to do this. Please promote me first!',
+          groupText(language, '⚠️ Mizuki perlu menjadi admin kumpulan untuk melakukan tindakan ini.',
+            '⚠️ I need to be a group admin to do this. Please promote me first!'),
           msg
         );
         return;
@@ -290,13 +390,15 @@ export async function handleMessage(
         handler.cooldownSeconds
       );
       if (onCooldown) {
+        blocked('cooldown');
         const mins = Math.floor(remainingSeconds / 60);
         const secs = remainingSeconds % 60;
         const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
         await sendReply(
           sock,
           groupJid,
-          `⏳ Command *${handler.name}* is on cooldown. Try again in ${timeStr}.`,
+          groupText(language, `⏳ Arahan *${handler.name}* perlu menunggu. Cuba lagi dalam ${timeStr}.`,
+            `⏳ Command *${handler.name}* is on cooldown. Try again in ${timeStr}.`),
           msg
         );
         return;
@@ -305,18 +407,21 @@ export async function handleMessage(
 
     // Persistent per-user protection for commands that explicitly opt in (AI).
     if (handler.userRateLimit) {
-      const limit = await consumeUserRateLimit(
+      const userRateLimit = handler.userRateLimit;
+      const limit = await measureAIStage(aiTiming, 'rate_limit_db', () => consumeUserRateLimit(
         userId,
         handler.category,
-        handler.userRateLimit.maxUses,
-        handler.userRateLimit.windowSeconds
-      );
+        userRateLimit.maxUses,
+        userRateLimit.windowSeconds
+      ));
       if (!limit.allowed) {
+        blocked('rate_limit');
         await sendReply(
           sock,
           groupJid,
-          `⏳ Had penggunaan dicapai. Cuba lagi dalam ${limit.remainingSeconds} saat.`,
-          msg
+          groupText(language, `⏳ Had penggunaan dicapai. Cuba lagi dalam ${limit.remainingSeconds} saat.`,
+            `⏳ Usage limit reached. Try again in ${limit.remainingSeconds} seconds.`),
+          msg, aiTiming
         );
         return;
       }
@@ -327,8 +432,9 @@ export async function handleMessage(
       message: msg,
       args: parsed.isWakeWord ? parsed.args : parsed.args,
       sender: { waJid: senderJid, userId },
-      group: { waGroupId: groupJid, groupId },
+      group: { waGroupId: groupJid, groupId, settings: groupSettings },
       rawText: parsed.rawText,
+      aiTiming,
     };
 
     // Attach the socket to the context for handlers that need it (admin commands)
@@ -339,6 +445,7 @@ export async function handleMessage(
       'Executing command'
     );
 
+    tracked = { command: handler.name, started: Date.now(), media: handler.category === 'media' && Boolean(handler.mediaJobType) };
     // Status reactions are reserved for media conversion commands only.
     const usesProcessingReaction = handler.category === 'media' && handler.processingReaction === true;
     if (usesProcessingReaction) {
@@ -348,19 +455,58 @@ export async function handleMessage(
 
     // Execute the handler
     let result: CommandResult;
+    let mediaJobId: number | undefined;
+    if (handler.mediaJobType) {
+      try {
+        mediaJobId = await createMediaJob(userId, handler.mediaJobType);
+        tracked.jobId = mediaJobId;
+      } catch (err) {
+        logger.warn({ err, jobType: handler.mediaJobType }, 'Could not create media job audit row');
+      }
+    }
+
+    const executeTracked = async (): Promise<CommandResult> => {
+      if (mediaJobId) {
+        try { await setMediaJobStatus(mediaJobId, 'processing'); } catch (err) {
+          logger.warn({ err, mediaJobId }, 'Could not mark media job as processing');
+        }
+      }
+      try {
+        const commandResult = await handler.execute(ctx);
+        if (tracked) tracked.executedSuccess = commandResult.success;
+        if (mediaJobId) {
+          try {
+            await setMediaJobStatus(mediaJobId, commandResult.success ? 'done' : 'failed');
+          } catch (err) {
+            logger.warn({ err, mediaJobId }, 'Could not finish media job audit row');
+          }
+        }
+        return commandResult;
+      } catch (err) {
+        if (mediaJobId) {
+          try { await setMediaJobStatus(mediaJobId, 'failed'); } catch {}
+        }
+        throw err;
+      }
+    };
     try {
       result = handler.category === 'media' && config.media.queueEnabled
-        ? await mediaQueue.run(() => handler.execute(ctx))
-        : await handler.execute(ctx);
+        ? await mediaQueue.run(executeTracked)
+        : await executeTracked();
     } catch (err) {
       if (!(err instanceof MediaQueueFullError)) throw err;
+      if (mediaJobId) {
+        try { await setMediaJobStatus(mediaJobId, 'failed'); } catch {}
+      }
       result = {
-        reply: '⏳ Mizuki sedang memproses terlalu banyak media. Cuba lagi sebentar nanti.',
+        reply: groupText(language, '⏳ Mizuki sedang memproses terlalu banyak media. Cuba lagi sebentar nanti.',
+          '⏳ Mizuki is processing too much media. Please try again shortly.'),
         success: false,
         error: err.message,
       };
     }
 
+    if (!result.success) record(false, errorCategory(result.error));
     // Record cooldown if the command has one and succeeded
     if (handler.cooldownSeconds && handler.cooldownSeconds > 0 && result.success) {
       await recordUsage(groupId, handler.name);
@@ -369,7 +515,7 @@ export async function handleMessage(
     // Carousel commands may return several media items from one post.
     const replies = Array.isArray(result.reply) ? result.reply : [result.reply];
     for (const reply of replies) {
-      await sendReply(sock, groupJid, reply, msg);
+      await sendReply(sock, groupJid, reply, msg, aiTiming);
     }
 
     if (usesProcessingReaction) {
@@ -377,6 +523,10 @@ export async function handleMessage(
       processingReactionStarted = false;
     }
 
+    aiOutcome = result.success ? 'success' : 'failed';
+    record(result.success);
+    // End response latency before the separate command-usage audit write.
+    aiTiming?.finish(aiOutcome);
     // Log command usage (always, regardless of success)
     await logCommandUsage(groupId, userId, handler.name);
 
@@ -384,6 +534,8 @@ export async function handleMessage(
       logger.warn({ command: handler.name, error: result.error }, 'Command failed');
     }
   } catch (err) {
+    aiOutcome = tracked?.executedSuccess ? 'delivery_failed' : 'failed';
+    record(false, tracked?.executedSuccess ? 'delivery_failed' : errorCategory(err));
     // Top-level safety net — never let a handler crash the bot
     logger.error(
       {
@@ -402,10 +554,13 @@ export async function handleMessage(
           await sendStatusReaction(sock, jid, msg, '❌');
           processingReactionStarted = false;
         }
-        await sendReply(sock, jid, '❌ Something went wrong. Please try again later.', msg);
+        await sendReply(sock, jid, groupText(language, '❌ Ada masalah berlaku. Sila cuba lagi sebentar nanti.',
+          '❌ Something went wrong. Please try again later.'), msg, aiTiming);
       }
     } catch {
       // If even the error reply fails, just log and move on
     }
+  } finally {
+    aiTiming?.finish(aiOutcome);
   }
 }

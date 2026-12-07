@@ -1,18 +1,22 @@
 /**
  * Reconnection logic with exponential backoff.
- * Start at 2s, double each attempt, cap at 60s.
+ * Start at 2s, double each attempt, cap at 15s for prompt home-network recovery.
  */
 
 import { logger } from '../services/logger';
 import { DisconnectReason } from '@whiskeysockets/baileys';
-import { Boom } from '@hapi/boom';
+
+interface DisconnectError extends Error {
+  output?: { statusCode?: number };
+}
 
 const INITIAL_DELAY_MS = 2000;
-const MAX_DELAY_MS = 60000;
+const MAX_DELAY_MS = 15000;
 const BACKOFF_MULTIPLIER = 2;
 
 let currentDelay = INITIAL_DELAY_MS;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectGeneration = 0;
 
 /**
  * Determines whether the bot should reconnect based on the disconnect reason,
@@ -22,9 +26,9 @@ let reconnectTimer: NodeJS.Timeout | null = null;
  */
 export function handleDisconnect(
   lastDisconnect: { error?: Error; date?: Date } | undefined,
-  reconnectFn: () => void
+  reconnectFn: () => void | Promise<void>
 ): boolean {
-  const error = lastDisconnect?.error as Boom | undefined;
+  const error = lastDisconnect?.error as DisconnectError | undefined;
   const statusCode = error?.output?.statusCode;
 
   // Deliberate logout — session is dead, no auto-reconnect
@@ -44,10 +48,16 @@ export function handleDisconnect(
 
   if (reconnectTimer) clearTimeout(reconnectTimer);
 
+  const generation = reconnectGeneration;
   reconnectTimer = setTimeout(() => {
-    reconnectFn();
-    // Increase delay for next attempt
+    reconnectTimer = null;
+    // Increase before calling: a synchronous failure must use the next delay.
     currentDelay = Math.min(currentDelay * BACKOFF_MULTIPLIER, MAX_DELAY_MS);
+    void Promise.resolve().then(reconnectFn).catch(() => {
+      if (generation !== reconnectGeneration) return;
+      logger.warn('Reconnect startup failed; scheduling another attempt');
+      handleDisconnect(undefined, reconnectFn);
+    });
   }, currentDelay);
 
   return true;
@@ -57,6 +67,7 @@ export function handleDisconnect(
  * Resets the backoff delay to initial value. Call on successful connection.
  */
 export function resetBackoff(): void {
+  reconnectGeneration++;
   currentDelay = INITIAL_DELAY_MS;
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);

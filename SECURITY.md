@@ -93,13 +93,24 @@ Assume any uploaded secret has been compromised.
 3. Restart Mizuki.
 
 ```sql
-ALTER USER 'mizuki'@'localhost'
-IDENTIFIED BY 'new_strong_password';
-
-FLUSH PRIVILEGES;
+ALTER ROLE mizuki WITH PASSWORD 'new_strong_password';
 ```
 
 Deleting a secret from the latest commit does not remove it from Git history. Rotate the secret even after cleaning the repository history.
+
+### If a Malicious Dependency Was Installed
+
+1. Stop Mizuki before changing packages.
+2. Replace the dependency and regenerate the lockfile from a trusted registry.
+3. Remove `node_modules` and reinstall with `npm ci`.
+4. Run `npm run security:check`, `npm test`, and `npm run doctor`.
+5. Rotate every secret available to the affected Node.js process, including AI
+   provider keys and the dedicated PostgreSQL password.
+6. Log out the affected WhatsApp linked device, remove `auth_state/`, and pair a
+   fresh session only after the dependency audit is clean.
+
+Do not run `npm audit fix --force` without reviewing the proposed major or
+breaking dependency changes.
 
 ---
 
@@ -239,6 +250,9 @@ Users can delete their memory and opt out with:
 ```text
 !m forgetme
 ```
+
+They can opt back in for future conversations with `!m rememberme`. Deleted
+history remains deleted.
 
 ---
 

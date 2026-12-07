@@ -1,6 +1,6 @@
 /**
  * Repository: ai_memory table.
- * Manages the rolling conversation window for per-user AI memory.
+ * Manages rolling windows per user, group and personality revision.
  */
 
 import { getPool } from '../db';
@@ -13,24 +13,25 @@ export interface MemoryRow extends QueryResultRow {
   group_id: number | null;
   role: 'user' | 'assistant';
   content: string;
+  personality_revision: number;
   created_at: Date;
 }
 
 /**
- * Loads the most recent N memory entries for a user in one group.
+ * Loads the most recent N entries only from the selected personality revision.
  * N = config.bot.memoryWindow * 2 (each exchange = 1 user + 1 assistant row).
  */
-export async function loadMemory(userId: number, groupId: number): Promise<MemoryRow[]> {
+export async function loadMemory(userId: number, groupId: number, revision: number): Promise<MemoryRow[]> {
   const pool = getPool();
   const limit = config.bot.memoryWindow * 2;
 
   const { rows } = await pool.query<MemoryRow>(
     `SELECT * FROM (
        SELECT * FROM ai_memory
-       WHERE user_id = $1 AND group_id = $2
+       WHERE user_id = $1 AND group_id = $2 AND personality_revision = $4
        ORDER BY created_at DESC, id DESC LIMIT $3
      ) AS recent ORDER BY created_at ASC, id ASC`,
-    [userId, groupId, limit]
+    [userId, groupId, limit, revision]
   );
   return rows as MemoryRow[];
 }
@@ -42,12 +43,13 @@ export async function addMemory(
   userId: number,
   groupId: number | null,
   role: 'user' | 'assistant',
-  content: string
+  content: string,
+  revision: number
 ): Promise<void> {
   const pool = getPool();
   await pool.query(
-    'INSERT INTO ai_memory (user_id, group_id, role, content) VALUES ($1, $2, $3, $4)',
-    [userId, groupId, role, content]
+    'INSERT INTO ai_memory (user_id, group_id, role, content, personality_revision) VALUES ($1, $2, $3, $4, $5)',
+    [userId, groupId, role, content, revision]
   );
 }
 
@@ -56,17 +58,18 @@ export async function addMemoryExchange(
   userId: number,
   groupId: number,
   userMessage: string,
-  assistantMessage: string
+  assistantMessage: string,
+  revision: number
 ): Promise<void> {
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
     await client.query(
-      `INSERT INTO ai_memory (user_id, group_id, role, content)
-       VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)`,
+      `INSERT INTO ai_memory (user_id, group_id, role, content, personality_revision)
+       VALUES ($1, $2, $3, $4, $5), ($1, $2, $6, $7, $5)`,
       [
-        userId, groupId, 'user', userMessage,
-        userId, groupId, 'assistant', assistantMessage,
+        userId, groupId, 'user', userMessage, revision,
+        'assistant', assistantMessage,
       ]
     );
     await client.query('COMMIT');
@@ -80,26 +83,27 @@ export async function addMemoryExchange(
 
 /**
  * Prunes old memory rows beyond the rolling window.
- * Keeps only the most recent (memoryWindow * 2) rows per user and group.
+ * Keeps the newest (memoryWindow * 2) rows in this revision, leaving older revisions archived.
  */
-export async function pruneMemory(userId: number, groupId: number): Promise<void> {
+export async function pruneMemory(userId: number, groupId: number, revision: number): Promise<void> {
   const pool = getPool();
   const limit = config.bot.memoryWindow * 2;
 
   await pool.query(
     `WITH keep AS (
        SELECT id FROM ai_memory
-       WHERE user_id = $1 AND group_id = $2
+       WHERE user_id = $1 AND group_id = $2 AND personality_revision = $4
        ORDER BY created_at DESC, id DESC
        LIMIT $3
      )
      DELETE FROM ai_memory
      WHERE user_id = $1
        AND group_id = $2
+       AND personality_revision = $4
        AND id NOT IN (
          SELECT id FROM keep
        )`,
-    [userId, groupId, limit]
+    [userId, groupId, limit, revision]
   );
 }
 

@@ -1,11 +1,26 @@
 {
   "name": "mizuki-bot",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Mizuki — WhatsApp community bot with AI, admin, media, and minigame commands",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
+    "start:managed": "node dist/tools/supervisor.js",
+    "linux:setup": "npm run build && node scripts/linux-service.cjs install",
+    "linux:start": "node scripts/linux-service.cjs start",
+    "linux:stop": "node scripts/linux-service.cjs stop",
+    "linux:restart": "node scripts/linux-service.cjs restart",
+    "linux:status": "node scripts/linux-service.cjs status",
+    "linux:logs": "node scripts/linux-service.cjs logs",
+    "linux:enable": "node scripts/linux-service.cjs enable",
+    "linux:disable": "node scripts/linux-service.cjs disable",
+    "windows:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action Install",
+    "windows:status": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action Status",
+    "windows:enable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action EnableBot",
+    "windows:disable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action DisableBot",
+    "windows:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action StopBot",
+    "windows:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-tasks.ps1 -Action RestartBot",
     "dev": "tsc && node dist/index.js",
     "migrate": "tsc && node dist/data/migrate.js",
     "db:backup": "npm run build && node dist/tools/database.js backup",
@@ -13,22 +28,24 @@
     "db:check": "npm run build && node dist/tools/database.js check",
     "db:verify": "npm run build && node dist/tools/database.js verify",
     "db:restore": "npm run build && node dist/tools/database.js restore",
-    "test": "npm run build && node --test tests/core.test.js",
-    "audit": "npm audit"
+    "doctor": "npm run build && node dist/tools/doctor.js",
+    "test": "npm run build && node --test tests/*.test.js",
+    "test:db:settings": "npm run build && node tests/group-settings.integration.js",
+    "test:db:personality": "npm run build && node tests/personality.integration.js",
+    "audit": "npm audit",
+    "security:check": "npm audit --omit=dev"
   },
   "dependencies": {
     "@google/genai": "^2.15.0",
-    "@whiskeysockets/baileys": "npm:@sairidev/baileys-new@^0.3.21",
+    "@whiskeysockets/baileys": "6.7.24",
     "dotenv": "^16.4.7",
-    "fluent-ffmpeg": "^2.1.3",
     "node-webpmux": "^3.2.1",
     "pg": "^8.23.0",
     "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0",
-    "sharp": "^0.35.3"
+    "sharp": "0.35.5"
   },
   "devDependencies": {
-    "@types/fluent-ffmpeg": "^2.1.27",
     "@types/node": "^22.10.0",
     "@types/pg": "^8.23.1",
     "@types/qrcode-terminal": "^0.12.2",
@@ -36,6 +53,5 @@
   },
   "engines": {
     "node": ">=20.0.0"
-  },
-  "packageManager": "yarn@4.9.2+sha512.1fc009bc09d13cfd0e19efa44cbfc2b9cf6ca61482725eb35bbc5e257e093ebf4130db6dfe15d604ff4b79efd8e1e8e99b25fa7d0a6197c9f9826358d4d65c3c"
+  }
 }

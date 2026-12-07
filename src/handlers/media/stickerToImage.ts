@@ -10,6 +10,7 @@ import { config } from '../../config';
 export const stickerToImageHandler: CommandHandler = {
   name: 'img',
   category: 'media',
+  mediaJobType: 'sticker_to_image',
   adminOnly: false,
   processingReaction: true,
 

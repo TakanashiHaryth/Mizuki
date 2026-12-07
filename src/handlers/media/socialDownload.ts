@@ -15,7 +15,14 @@ export function createSocialDownloadHandler(
   return {
     name,
     category: 'media',
+    mediaJobType: ({
+      yt: 'youtube_download',
+      tt: 'tiktok_download',
+      ig: 'instagram_download',
+      x: 'x_download',
+    } as const)[name],
     adminOnly: false,
+    feature: 'download',
     processingReaction: true,
 
     async execute(ctx: CommandContext): Promise<CommandResult> {

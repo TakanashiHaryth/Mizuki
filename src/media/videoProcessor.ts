@@ -1,4 +1,3 @@
-import ffmpeg from 'fluent-ffmpeg';
 import { logger } from '../services/logger';
 import { config } from '../config';
 import fs from 'fs';
@@ -8,6 +7,24 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { addStickerMetadata } from './stickerMetadata';
 
+interface ProbeStream {
+  index: number;
+  codec_type?: string;
+  codec_name?: string;
+  pix_fmt?: string;
+  width?: number;
+  height?: number;
+  duration?: string | number;
+  avg_frame_rate?: string;
+  r_frame_rate?: string;
+  disposition?: { attached_pic?: number };
+}
+
+export interface VideoProbeData {
+  streams: ProbeStream[];
+  format: { duration?: string | number; format_name?: string };
+}
+
 const STATUS_PROTOCOL_WHITELIST = 'file';
 const STATUS_FORMAT_WHITELIST = 'mov,matroska,webm,avi';
 
@@ -16,46 +33,25 @@ function tempFile(ext: string): string {
   return path.join(os.tmpdir(), `mizuki_${name}.${ext}`);
 }
 
-function runFfmpeg(command: ffmpeg.FfmpegCommand, timeoutMs = 0): Promise<void> {
+function runFfmpeg(args: string[], timeoutMs = config.media.statusProcessingTimeoutMs): Promise<void> {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    let timedOut = false;
-    let timer: NodeJS.Timeout | undefined;
-    let killFallback: NodeJS.Timeout | undefined;
-    const finish = (err?: Error) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (killFallback) clearTimeout(killFallback);
-      if (timedOut) reject(new Error('Video mengambil masa terlalu lama untuk diproses.'));
-      else if (err) reject(err);
+    execFile(config.media.ffmpegPath, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...args], {
+      timeout: timeoutMs,
+      killSignal: 'SIGKILL',
+      maxBuffer: 256 * 1024,
+      windowsHide: true,
+    }, (err) => {
+      if (err) reject(err.killed
+        ? new Error('Video mengambil masa terlalu lama untuk diproses.') : err);
       else resolve();
-    };
-
-    command
-      .on('end', () => finish())
-      .on('error', (err) => finish(err))
-      .run();
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        timedOut = true;
-        try {
-          command.kill('SIGKILL');
-          killFallback = setTimeout(() => finish(), 5000);
-        } catch {
-          finish();
-        }
-      }, timeoutMs);
-    }
+    });
   });
 }
 
-function probeVideo(inputPath: string): Promise<ffmpeg.FfprobeData> {
+function probeVideo(inputPath: string): Promise<VideoProbeData> {
   return new Promise((resolve, reject) => {
     execFile(
-      'ffprobe',
+      config.media.ffprobePath,
       [
         '-v', 'error',
         '-protocol_whitelist', STATUS_PROTOCOL_WHITELIST,
@@ -77,7 +73,7 @@ function probeVideo(inputPath: string): Promise<ffmpeg.FfprobeData> {
           return;
         }
         try {
-          resolve(JSON.parse(stdout) as ffmpeg.FfprobeData);
+          resolve(JSON.parse(stdout) as VideoProbeData);
         } catch (parseError) {
           reject(parseError);
         }
@@ -86,7 +82,7 @@ function probeVideo(inputPath: string): Promise<ffmpeg.FfprobeData> {
   });
 }
 
-function primaryVideoStream(metadata: ffmpeg.FfprobeData): ffmpeg.FfprobeStream | undefined {
+function primaryVideoStream(metadata: VideoProbeData): ProbeStream | undefined {
   return metadata.streams.find(
     (stream) => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1
   );
@@ -101,7 +97,7 @@ function frameRate(value?: string): number {
 }
 
 /** Rejects media that could consume disproportionate decoder resources. */
-export function validateStatusVideoMetadata(metadata: ffmpeg.FfprobeData): void {
+export function validateStatusVideoMetadata(metadata: VideoProbeData): void {
   const video = primaryVideoStream(metadata);
   const durations = [Number(metadata.format.duration), Number(video?.duration)]
     .filter((value) => Number.isFinite(value) && value > 0);
@@ -124,7 +120,7 @@ export function validateStatusVideoMetadata(metadata: ffmpeg.FfprobeData): void 
 }
 
 /** True when FFmpeg can remux the source to MP4 without reducing quality. */
-export function canRemuxStatusVideo(metadata: ffmpeg.FfprobeData): boolean {
+export function canRemuxStatusVideo(metadata: VideoProbeData): boolean {
   const video = primaryVideoStream(metadata);
   const audio = metadata.streams.find((stream) => stream.codec_type === 'audio');
   const formatNames = metadata.format.format_name?.split(',') || [];
@@ -152,15 +148,19 @@ export async function gifToVideo(buffer: Buffer): Promise<Buffer> {
 
   try {
     fs.writeFileSync(inputPath, buffer);
-    await runFfmpeg(
-      ffmpeg(inputPath)
-        .outputOptions([
-          '-movflags', 'faststart',
-          '-pix_fmt', 'yuv420p',
-          '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-        ])
-        .output(outputPath)
-    );
+    await runFfmpeg([
+      '-protocol_whitelist', 'file',
+      '-format_whitelist', `${STATUS_FORMAT_WHITELIST},gif`,
+      '-i', inputPath,
+      '-fs', String(config.media.maxFileSizeMB * 1024 * 1024),
+      '-c:v', 'libx264', '-c:a', 'aac',
+      '-movflags', '+faststart', '-pix_fmt', 'yuv420p',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      '-threads', String(config.media.ffmpegThreads), outputPath,
+    ]);
+    if (fs.statSync(outputPath).size >= config.media.maxFileSizeMB * 1024 * 1024) {
+      throw new Error('Video hasil GIF melebihi had saiz.');
+    }
     return fs.readFileSync(outputPath);
   } catch (err) {
     logger.error({ err }, 'Failed to convert GIF to video');
@@ -185,27 +185,25 @@ export async function prepareStatusVideo(buffer: Buffer): Promise<PreparedStatus
     const video = primaryVideoStream(metadata)!;
 
     const preservedOriginalQuality = canRemuxStatusVideo(metadata);
-    const command = ffmpeg(inputPath)
-      .inputOptions([
+    const args = [
         '-protocol_whitelist', STATUS_PROTOCOL_WHITELIST,
         '-format_whitelist', STATUS_FORMAT_WHITELIST,
-      ])
-      .outputOptions([
+        '-i', inputPath,
         '-map_metadata', '-1',
         '-map_chapters', '-1',
         '-fs', String(maxBytes),
         '-t', String(config.media.statusMaxDurationSeconds),
-      ]);
+      ];
 
     if (preservedOriginalQuality) {
-      command.outputOptions([
+      args.push(
         '-map', `0:${video.index}`,
         '-map', '0:a:0?',
         '-c', 'copy',
         '-movflags', '+faststart',
-      ]);
+      );
     } else {
-      command.outputOptions([
+      args.push(
         '-map', `0:${video.index}`,
         '-map', '0:a:0?',
         '-sn',
@@ -221,11 +219,11 @@ export async function prepareStatusVideo(buffer: Buffer): Promise<PreparedStatus
         '-ar', '48000',
         '-threads', String(config.media.ffmpegThreads),
         '-movflags', '+faststart',
-      ]);
+      );
     }
 
     await runFfmpeg(
-      command.format('mp4').output(outputPath),
+      [...args, '-f', 'mp4', outputPath],
       config.media.statusProcessingTimeoutMs
     );
     const outputSize = fs.statSync(outputPath).size;
@@ -295,9 +293,11 @@ export async function videoToAnimatedSticker(
       ].join(',');
 
       await runFfmpeg(
-        ffmpeg(inputPath)
-          .duration(config.media.maxVideoDurationSeconds)
-          .outputOptions([
+        [
+            '-protocol_whitelist', 'file',
+            '-format_whitelist', STATUS_FORMAT_WHITELIST,
+            '-i', inputPath,
+            '-t', String(config.media.maxVideoDurationSeconds),
             '-an',
             '-c:v', 'libwebp_anim',
             '-lossless', '0',
@@ -306,9 +306,8 @@ export async function videoToAnimatedSticker(
             '-threads', String(config.media.ffmpegThreads),
             '-loop', '0',
             '-vf', filter,
-          ])
-          .format('webp')
-          .output(outputPath)
+            '-f', 'webp', outputPath,
+          ]
       );
 
       const result = await addStickerMetadata(fs.readFileSync(outputPath));

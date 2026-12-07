@@ -10,6 +10,7 @@ import { isDeclaredFileSizeAllowed, resolveVideoMedia } from '../../media/messag
 export const gifToVideoHandler: CommandHandler = {
   name: 'tovideo',
   category: 'media',
+  mediaJobType: 'gif_to_video',
   adminOnly: false,
   processingReaction: true,
 

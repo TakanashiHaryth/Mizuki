@@ -8,6 +8,7 @@ import { CommandHandler, CommandResult, CommandContext } from '../../types';
 import { WASocket } from '@whiskeysockets/baileys';
 import { getUserByJid } from '../../data/repositories/userRepo';
 import { logger } from '../../services/logger';
+import { canonicalParticipantJid, findParticipant } from '../../services/jid';
 
 export const infoMemberHandler: CommandHandler = {
   name: 'infomember',
@@ -27,13 +28,14 @@ export const infoMemberHandler: CommandHandler = {
 
     try {
       const metadata = await sock.groupMetadata(ctx.group.waGroupId);
-      const participant = metadata.participants.find((p: any) => p.id === targetJid);
+      const participant = findParticipant(metadata.participants, targetJid);
 
       if (!participant) {
         return { reply: '⚠️ Member not found in this group.', success: false };
       }
 
-      const user = await getUserByJid(targetJid);
+      const canonicalJid = canonicalParticipantJid(participant);
+      const user = await getUserByJid(canonicalJid);
       const role =
         participant.admin === 'superadmin'
           ? 'Super Admin'
@@ -53,7 +55,9 @@ export const infoMemberHandler: CommandHandler = {
         '👤 *Member Info*',
         '',
         `📛 Name: ${user?.display_name || 'Unknown'}`,
-        `📱 Number: +${targetJid.split('@')[0]}`,
+        canonicalJid.endsWith('@s.whatsapp.net')
+          ? `📱 Number: +${canonicalJid.split('@')[0]}`
+          : `🆔 WhatsApp ID: ${canonicalJid.split('@')[0]}`,
         `👑 Role: ${role}`,
         `📅 First seen: ${firstSeen}`,
       ].join('\n');

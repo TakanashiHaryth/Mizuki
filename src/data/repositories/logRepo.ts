@@ -6,14 +6,22 @@
 import { getPool } from '../db';
 import { QueryResultRow } from 'pg';
 
-/**
- * Logs an admin action (kick, promote, demote, tagall).
- */
+export type AdminActionType =
+  | 'kick'
+  | 'promote'
+  | 'demote'
+  | 'tagall'
+  | 'delete'
+  | 'personality_set'
+  | 'personality_reset'
+  | 'group_settings';
+
+/** Logs every state-changing admin action. */
 export async function logAdminAction(
   groupId: number,
   actorUserId: number,
   targetUserId: number | null,
-  actionType: 'kick' | 'promote' | 'demote' | 'tagall'
+  actionType: AdminActionType
 ): Promise<void> {
   const pool = getPool();
   await pool.query(

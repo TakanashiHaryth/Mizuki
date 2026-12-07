@@ -9,13 +9,26 @@ function booleanFromEnv(name: string, fallback: boolean): boolean {
   if (!value) return fallback;
   if (['1', 'true', 'yes', 'on'].includes(value)) return true;
   if (['0', 'false', 'no', 'off'].includes(value)) return false;
-  return fallback;
+  throw new Error(`${name} must be true or false (received "${process.env[name]}")`);
 }
 
 function integerFromEnv(name: string, fallback: number, min: number, max: number): number {
-  const parsed = Number.parseInt(process.env[name] || '', 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(max, Math.max(min, parsed));
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^-?\d+$/.test(raw)) {
+    throw new Error(`${name} must be a whole number between ${min} and ${max}`);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be between ${min} and ${max} (received "${raw}")`);
+  }
+  return parsed;
+}
+
+function stringFromEnv(name: string, fallback: string, pattern?: RegExp): string {
+  const value = process.env[name]?.trim() || fallback;
+  if (pattern && !pattern.test(value)) throw new Error(`${name} contains an unsupported value`);
+  return value;
 }
 
 function loadPackageVersion(): string {
@@ -44,6 +57,7 @@ export const config = {
   openRouter: {
     apiKey: process.env.OPENROUTER_API_KEY || '',
     model: process.env.OPENROUTER_MODEL || 'openrouter/free',
+    fallbackEnabled: booleanFromEnv('AI_FALLBACK_ENABLED', true),
   },
 
   /** PostgreSQL connection (DATABASE_URL is preferred for hosted deployments). */
@@ -68,9 +82,9 @@ export const config = {
   /** Bot behavior */
   bot: {
     /** Number of past exchanges kept per user (1 exchange = user + assistant msg) */
-    memoryWindow: parseInt(process.env.MEMORY_WINDOW || '5', 10),
+    memoryWindow: integerFromEnv('MEMORY_WINDOW', 5, 0, 50),
     /** Command prefix */
-    prefix: process.env.BOT_PREFIX || '!m',
+    prefix: stringFromEnv('BOT_PREFIX', '!m', /^\S{1,10}$/),
     /** Wake-word (case-insensitive, must appear at start of message) */
     wakeWord: 'mizuki',
     /** Version string shown in the infobot command */
@@ -91,9 +105,22 @@ export const config = {
   /** Per-user abuse limits persisted in PostgreSQL */
   rateLimits: {
     ai: {
-      maxUses: parseInt(process.env.AI_RATE_LIMIT_MAX || '5', 10),
-      windowSeconds: parseInt(process.env.AI_RATE_LIMIT_WINDOW_SECONDS || '180', 10),
+      maxUses: integerFromEnv('AI_RATE_LIMIT_MAX', 5, 1, 1000),
+      windowSeconds: integerFromEnv('AI_RATE_LIMIT_WINDOW_SECONDS', 180, 1, 86400),
     },
+  },
+
+  /** Bounds all message work so bursts cannot exhaust DB/API connections. */
+  commands: {
+    maxConcurrent: integerFromEnv('COMMAND_MAX_CONCURRENT', 8, 1, 64),
+    maxQueued: integerFromEnv('COMMAND_MAX_QUEUE', 100, 1, 5000),
+  },
+
+  /** WhatsApp outbound pacing. Replies wait rather than being silently discarded. */
+  send: {
+    bucketSize: integerFromEnv('SEND_BUCKET_SIZE', 30, 1, 100),
+    refillPerSecond: integerFromEnv('SEND_REFILL_PER_SECOND', 1, 1, 20),
+    maxQueued: integerFromEnv('SEND_MAX_QUEUE', 200, 1, 5000),
   },
 
   /** Media processing limits */
@@ -101,7 +128,7 @@ export const config = {
     maxFileSizeMB: 16,
     maxVideoDurationSeconds: 10,
     stickerSize: 512,
-    maxAnimatedStickerSizeKB: parseInt(process.env.ANIMATED_STICKER_MAX_SIZE_KB || '500', 10),
+    maxAnimatedStickerSizeKB: integerFromEnv('ANIMATED_STICKER_MAX_SIZE_KB', 500, 64, 2048),
     /** Smooth output; higher values trade size and encoding time for motion. */
     animatedStickerFps: integerFromEnv('ANIMATED_STICKER_FPS', 30, 8, 30),
     /** WebP 0-6: lower is faster, higher is slower but usually smaller. */
@@ -121,8 +148,10 @@ export const config = {
     /** Disable to bypass the queue and allow media commands to run immediately. */
     queueEnabled: booleanFromEnv('MEDIA_QUEUE_ENABLED', true),
     /** Process one CPU-heavy conversion at a time; other requests wait. */
-    maxConcurrentJobs: parseInt(process.env.MEDIA_MAX_CONCURRENT || '1', 10),
-    maxQueuedJobs: parseInt(process.env.MEDIA_MAX_QUEUE || '8', 10),
+    maxConcurrentJobs: integerFromEnv('MEDIA_MAX_CONCURRENT', 1, 1, 16),
+    maxQueuedJobs: integerFromEnv('MEDIA_MAX_QUEUE', 8, 0, 1000),
+    ffmpegPath: process.env.FFMPEG_PATH?.trim() || 'ffmpeg',
+    ffprobePath: process.env.FFPROBE_PATH?.trim() || 'ffprobe',
   },
 
   /** Metadata shown in WhatsApp sticker information */
@@ -135,7 +164,9 @@ export const config = {
   /** AI provider request behavior */
   ai: {
     /** Avoid leaving a group command waiting indefinitely on the provider. */
-    timeoutMs: parseInt(process.env.AI_TIMEOUT_MS || '60000', 10),
+    timeoutMs: integerFromEnv('AI_TIMEOUT_MS', 20000, 1000, 300000),
+    /** Move to fallback sooner; only used when another provider is available. */
+    primaryTimeoutMs: integerFromEnv('AI_PRIMARY_TIMEOUT_MS', 10000, 1000, 300000),
   },
 
   /** Public social-media downloads powered by local command-line tools. */
@@ -156,11 +187,19 @@ export const config = {
 
   /** Local audit-log retention */
   privacy: {
-    logRetentionDays: parseInt(process.env.LOG_RETENTION_DAYS || '90', 10),
+    logRetentionDays: integerFromEnv('LOG_RETENTION_DAYS', 90, 1, 3650),
+  },
+
+  /** Logging */
+  operations: {
+    watchEnabled: booleanFromEnv('BOT_WATCH_ENABLED', true),
   },
 
   /** Logging */
   log: {
     level: process.env.LOG_LEVEL || 'info',
+    directory: process.env.LOG_DIRECTORY || 'logs',
+    maxFileSizeMB: integerFromEnv('LOG_FILE_MAX_MB', 10, 1, 100),
+    archives: integerFromEnv('LOG_FILE_ARCHIVES', 5, 1, 30),
   },
 } as const;

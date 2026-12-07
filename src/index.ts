@@ -5,16 +5,11 @@
  * group participant changes, connects to PostgreSQL, and starts the message router.
  */
 
-import makeWASocket, {
-  DisconnectReason,
-  WASocket,
-  BaileysEventMap,
-} from '@whiskeysockets/baileys';
-import { Boom } from '@hapi/boom';
+import makeWASocket, { WASocket } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import { loadAuthState, getLatestVersion } from './connection/session';
 import { handleDisconnect, resetBackoff } from './connection/reconnect';
-import { handleMessage } from './router/router';
+import { handleMessage, isActionableGroupMessage, notifyCommandQueueFull } from './router/router';
 import { testConnection } from './data/db';
 import { upsertUser } from './data/repositories/userRepo';
 import { configuredAIProviders } from './llm/aiAdapter';
@@ -23,22 +18,30 @@ import { logger, maskJid } from './services/logger';
 import { config } from './config';
 import { pruneOldLogs } from './data/repositories/logRepo';
 import { botInstanceLock } from './services/singleInstance';
+import { commandQueue, WorkQueueFullError } from './services/taskQueue';
+import { ConsoleRuntime } from './services/consoleRuntime';
+import { consoleBridge } from './services/consoleOperations';
+import { mediaQueue } from './services/mediaQueue';
 
 /** The active Baileys socket */
 let sock: WASocket;
+let shuttingDown = false;
+const consoleRuntime = new ConsoleRuntime(() => ({ active: commandQueue.active, queued: commandQueue.queued }));
 
 /**
  * Creates and starts the WhatsApp connection.
  */
 async function startBot(): Promise<void> {
+  consoleRuntime.setConnection('connecting');
   logger.info('🚀 Starting Mizuki Bot...');
 
   // Test DB connection first — fail fast if PostgreSQL is unavailable.
   try {
     await testConnection();
   } catch (err) {
+    consoleRuntime.event('database_unavailable');
     logger.error({ err }, 'Failed to connect to PostgreSQL. Check DATABASE_URL or PG settings.');
-    process.exit(1);
+    throw err;
   }
 
   try {
@@ -71,19 +74,24 @@ async function startBot(): Promise<void> {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      consoleRuntime.event('pairing_required');
       qrcode.generate(qr, { small: true });
       logger.info('📱 Scan the QR code above with WhatsApp to connect!');
     }
 
     if (connection === 'open') {
+      consoleRuntime.setConnection('connected');
       logger.info('✅ Connected to WhatsApp successfully!');
       resetBackoff();
     }
 
     if (connection === 'close') {
+      consoleRuntime.setConnection('disconnected');
+      if (shuttingDown) return;
       const shouldReconnect = handleDisconnect(lastDisconnect, startBot);
       if (!shouldReconnect) {
         logger.error('💀 Session is dead. Delete auth_state/ folder and restart to re-scan QR.');
+        void shutdown('SESSION_EXPIRED', 2);
       }
     }
   });
@@ -94,13 +102,30 @@ async function startBot(): Promise<void> {
 
   // ─── Message handling ───
 
-  sock.ev.on('messages.upsert', async (upsert: any) => {
+  sock.ev.on('messages.upsert', (upsert: any) => {
     // Only process new messages (not history sync)
     if (upsert.type !== 'notify') return;
 
     for (const msg of upsert.messages) {
-      // Process each message through the router
-      await handleMessage(sock, msg);
+      if (!isActionableGroupMessage(msg)) continue;
+      // Bounded parallel processing keeps the socket responsive without
+      // allowing a message burst to exhaust DB/API connections.
+      const enqueuedAt = performance.now();
+      void commandQueue.run(() => handleMessage(sock, msg, undefined, enqueuedAt)).catch((err) => {
+        if (err instanceof WorkQueueFullError) {
+          consoleRuntime.event('queue_full');
+          logger.warn(
+            { queued: commandQueue.queued, active: commandQueue.active },
+            'Incoming command rejected because the command queue is full'
+          );
+          void notifyCommandQueueFull(sock, msg).catch((sendErr) => {
+            logger.warn({ err: sendErr }, 'Could not send busy-queue notification');
+          });
+          return;
+        }
+        consoleRuntime.event('task_failed');
+        logger.error({ err }, 'Unhandled message task failure');
+      });
     }
   });
 
@@ -148,7 +173,7 @@ async function startBot(): Promise<void> {
     }
   });
 
-  logger.info(`🤖 Mizuki Bot v${config.bot.version} is ready!`);
+  logger.info(`🤖 Mizuki Bot v${config.bot.version} initialized; waiting for WhatsApp connection`);
   logger.info(`📝 Prefix: "${config.bot.prefix}" | Wake-word: "${config.bot.wakeWord}"`);
   const aiModels = configuredAIProviders.map(({ name, model }) => `${name}: ${model}`).join(' -> ');
   logger.info(`🧠 AI Model: ${aiModels || 'not configured'} | Memory window: ${config.bot.memoryWindow} exchanges`);
@@ -156,18 +181,26 @@ async function startBot(): Promise<void> {
 
 // ─── Graceful shutdown ───
 
-async function shutdown(signal: string): Promise<void> {
+async function shutdown(signal: string, exitCode = 0): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  resetBackoff();
   logger.info({ signal }, 'Shutting down Mizuki Bot...');
+  await consoleBridge.stop();
+  await consoleRuntime.stop();
   try {
     sock?.end(undefined);
     const { closePool } = await import('./data/db');
     await closePool();
   } catch {}
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('message', (message) => {
+  if (message === 'shutdown') void shutdown('WATCH_RELOAD');
+});
 process.on('exit', () => {
   try { botInstanceLock.release(); } catch {}
 });
@@ -176,12 +209,19 @@ process.on('exit', () => {
 
 try {
   botInstanceLock.acquire();
+  consoleRuntime.start();
 } catch (err) {
   logger.error({ err }, 'Mizuki startup blocked to protect the WhatsApp session');
   process.exit(1);
 }
 
-startBot().catch((err) => {
+consoleBridge.start({ pause: () => commandQueue.pause(), resume: () => commandQueue.resume(), paused: () => commandQueue.paused,
+  busy: () => commandQueue.active + commandQueue.queued + mediaQueue.active + mediaQueue.queued, canRetry: () => commandQueue.canAccept,
+  managed: process.env.MIZUKI_CONSOLE_MANAGED === '1' && typeof process.send === 'function', restart: () => { process.send?.('console-restart'); }
+}).then(() => startBot()).catch(async (err) => {
+  consoleRuntime.event('startup_failed');
   logger.error({ err }, 'Fatal error during startup');
+  await consoleBridge.stop();
+  await consoleRuntime.stop();
   process.exit(1);
 });

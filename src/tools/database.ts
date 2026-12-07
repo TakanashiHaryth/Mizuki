@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { createReadStream, createWriteStream, promises as fs } from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
+import { Writable } from 'stream';
 import { createGunzip, createGzip } from 'zlib';
 import { QueryResultRow } from 'pg';
 import { config } from '../config';
@@ -161,6 +162,7 @@ async function createBackup(label = 'manual'): Promise<string> {
 
   const checksum = await sha256(destination);
   await fs.writeFile(`${destination}.sha256`, `${checksum}  ${fileName}\n`, 'utf8');
+  await verifyBackupCommand([destination]);
   await pruneExpiredBackups();
   output(`✅ Backup berjaya: ${destination}`);
   output(`🔐 SHA-256: ${checksum}`);
@@ -209,6 +211,19 @@ async function verifyBackupCommand(args: string[]): Promise<void> {
   const filePath = await backupFromArgs(args);
   if (!(await fs.stat(filePath)).isFile()) throw new Error('Fail backup tidak sah');
   await verifyBackup(filePath);
+  let bytes = 0;
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length;
+      callback();
+    },
+  });
+  if (filePath.endsWith('.gz')) {
+    await pipeline(createReadStream(filePath), createGunzip(), sink);
+  } else {
+    await pipeline(createReadStream(filePath), sink);
+  }
+  if (bytes === 0) throw new Error('Backup kosong');
   output(`✅ Backup boleh dibaca: ${filePath}`);
 }
 
@@ -286,15 +301,25 @@ async function listBackups(): Promise<void> {
       }))
   );
   backups.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const legacyBackups = entries.filter(
+    (entry) => entry.isFile() && /\.sql(\.gz)?$/i.test(entry.name) && !/\.pg\.sql(\.gz)?$/i.test(entry.name)
+  );
 
   if (backups.length === 0) {
     output(`Tiada backup dalam ${backupDir}`);
+    if (legacyBackups.length > 0) {
+      output(`⚠️ ${legacyBackups.length} dump lama ditemui tetapi bukan format PostgreSQL Mizuki (.pg.sql.gz).`);
+      output('   Simpan untuk rujukan/migrasi manual; jangan gunakan dengan db:restore.');
+    }
     return;
   }
   output(`Backup untuk database "${databaseName()}":`);
   for (const backup of backups) {
     const sizeMB = (backup.stat.size / 1024 / 1024).toFixed(2);
     output(`- ${backup.name} (${sizeMB} MB, ${backup.stat.mtime.toLocaleString()})`);
+  }
+  if (legacyBackups.length > 0) {
+    output(`⚠️ ${legacyBackups.length} dump lama bukan format PostgreSQL dan diabaikan.`);
   }
 }
 
@@ -323,7 +348,12 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  const message = err instanceof Error ? err.message : String(err);
+  const nestedErrors = err instanceof AggregateError
+    ? [...err.errors].map((item) => item instanceof Error ? item.message : String(item)).filter(Boolean)
+    : [];
+  const message = err instanceof Error && err.message.trim()
+    ? err.message
+    : nestedErrors.join('; ') || String(err) || 'Ralat database tidak diketahui';
   process.stderr.write(`❌ ${message}\n`);
   if (/ECONNREFUSED|could not connect to server|timeout expired/i.test(message)) {
     process.stderr.write('💡 Pastikan PostgreSQL hidup dan DATABASE_URL/PGHOST dalam .env betul.\n');

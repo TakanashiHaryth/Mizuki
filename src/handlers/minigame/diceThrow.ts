@@ -14,7 +14,7 @@ export const diceThrowHandler: CommandHandler = {
   category: 'minigame',
   adminOnly: false,
 
-  async execute(ctx: CommandContext): Promise<CommandResult> {
+  async execute(_ctx: CommandContext): Promise<CommandResult> {
     const roll = crypto.randomInt(1, 7); // 1–6
     const emoji = DICE_EMOJI[roll - 1];
 

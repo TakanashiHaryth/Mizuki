@@ -12,7 +12,7 @@ export const flipCoinHandler: CommandHandler = {
   category: 'minigame',
   adminOnly: false,
 
-  async execute(ctx: CommandContext): Promise<CommandResult> {
+  async execute(_ctx: CommandContext): Promise<CommandResult> {
     const result = crypto.randomInt(2) === 0 ? 'Heads' : 'Tails';
     const emoji = result === 'Heads' ? '🐴' : '🐎';
 

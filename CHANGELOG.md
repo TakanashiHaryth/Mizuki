@@ -2,6 +2,62 @@
 
 All important changes to Mizuki will be recorded in this file.
 
+## [Unreleased]
+
+### Added
+
+- Safe per-AI-command stage timings for queues, database/memory, providers and
+  WhatsApp sends, without recording chat content or identities.
+- Configurable 10-second primary deadline when fallback is available; single
+  providers retain the normal 20-second deadline. Provider cancellation and an
+  outer deadline bound retries/hung requests without limiting chat text.
+- `!m settings` lets live group admins toggle AI, social downloads and minigames,
+  and choose `ms`/`en` for AI prompts, settings and router messages.
+- Group settings persist in PostgreSQL with enabled defaults and atomic before/after
+  audit records. Disabled AI/downloader commands are blocked before provider calls,
+  rate-limit consumption and media jobs; privacy controls and conversions remain available.
+- Added permission/gating tests and an explicit local PostgreSQL settings integration check.
+
+### Fixed
+
+- Custom personality prompts no longer force the default friendly speaking style.
+- AI conversation history is scoped to a persistent personality revision. Changing
+  or resetting personality starts fresh context without deleting archived history;
+  in-flight replies remain in their original revision. Identical traits do not
+  reset context and `forgetme` removes all revisions for the requesting user.
+- `!m help` now sends the full categorized command list in a plain text payload.
+  Official Baileys interpreted the previous interactive payload as text and
+  omitted its command sections without raising an error.
+
+### Security
+
+- Replaced the third-party `@sairidev/baileys-new` alias with the pinned official
+  `@whiskeysockets/baileys` 6.7.24 package.
+- Updated `sharp` to 0.35.5 and refreshed transitive dependencies so the
+  production dependency audit reports zero known vulnerabilities.
+- Added a regression test that prevents the removed Baileys fork from being
+  added back accidentally.
+
+### Maintenance
+
+- Managed mode now watches source changes, compiles into isolated staging output,
+  keeps the running bot on compile errors and reloads after successful builds.
+- Added owned-process Windows stop/restart commands to prevent orphan supervisors.
+- TypeScript no longer emits output for a build containing errors.
+- Fixed managed startup to recognize signed QR-paired Baileys 6 sessions even when
+  the separate `registered` flag remains false.
+- Replaced fluent-ffmpeg with direct FFmpeg execution; retained Status remux and
+  transcoding behavior and added deadlines to GIF/sticker conversions.
+- Added a Windows supervisor with crash backoff, bounded rotating logs, duplicate
+  process protection and a stop condition for expired WhatsApp sessions.
+- Added login-triggered bot setup (disabled until pairing) and a daily verified
+  PostgreSQL backup task for logged-in Windows users.
+- Backup verification now checks gzip readability before pruning old backups.
+- Added real GIF/MP4/WebM/sticker tests, crash recovery and corrupt-backup tests.
+- Added a GitHub Actions workflow for build/tests and production dependency audit.
+- Added `npm run security:check` for production-only dependency audits.
+- Added Git line-ending rules for consistent Windows and repository checkouts.
+
 ## [1.2.1] - 2026-09-02
 
 ### Changed
@@ -10,6 +66,13 @@ All important changes to Mizuki will be recorded in this file.
   driver, parameterized queries and `DATABASE_URL` support for 24/7 hosting.
 - Database backup and restore commands now use `pg_dump` and `psql`; local
   connection settings use the standard PostgreSQL `PG*` variables.
+- AI fallback is limited to transient failures and can be disabled explicitly.
+- AI memory opt-out can be reversed with `!m rememberme` without restoring deleted history.
+- Message work and WhatsApp sends use bounded queues; replies are no longer silently throttled.
+- Admin deletion/personality actions and all media-job states are included in PostgreSQL audit data.
+- WhatsApp LID/phone-JID matching is centralized for member and admin commands.
+- Runtime numeric/boolean configuration is validated at startup; `npm run doctor`
+  checks required local tools without revealing secrets.
 
 ### Compatibility
 

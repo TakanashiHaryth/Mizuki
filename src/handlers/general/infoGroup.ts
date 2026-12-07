@@ -48,13 +48,10 @@ export const infoGroupHandler: CommandHandler = {
         .filter(Boolean)
         .join('\n');
 
-      // We need to send mentions for admin tags, so send directly
-      await sock.sendMessage(ctx.group.waGroupId, {
-        text: info,
-        mentions: adminJids,
-      });
-
-      return { reply: '', success: true };
+      return {
+        reply: { type: 'text', text: info, mentions: adminJids },
+        success: true,
+      };
     } catch (err) {
       logger.error({ err }, 'InfoGroup failed');
       return {
