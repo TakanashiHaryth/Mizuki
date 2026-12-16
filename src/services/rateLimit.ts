@@ -201,7 +201,6 @@ export class SendRateLimiter {
       this.timer = undefined;
       this.drain();
     }, delayMs);
-    this.timer.unref?.();
   }
 
   get queued(): number { return this.waiting.length; }
